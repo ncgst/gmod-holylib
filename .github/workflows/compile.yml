@@ -56,6 +56,8 @@ jobs:
         run: python3 tests/upstream_runtime_guard_tests.py --sanitize
       - name: Check timer timing and callback lifetimes under sanitizers
         run: python3 tests/systimer_regression_tests.py
+      - name: Check multi-channel threaded voice FX under sanitizers
+        run: python3 tests/voicechat_threaded_split_tests.py --sanitize
 
   teleport_guard_tests:
     name: "Teleport recursion guard tests"
