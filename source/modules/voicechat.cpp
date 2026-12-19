@@ -1485,14 +1485,37 @@ struct PlayerEffectState
 	EffectStageState stages[MAX_VOICE_EFFECT_CHAIN];
 };
 
-// Keyed by player slot. Only ever touched on the main thread (the live
-// SV_BroadcastVoiceData -> PreProcessVoiceChat -> sync ApplyEffect path).
-static PlayerEffectState g_PlayerEffectState[MAX_PLAYERS];
-// Second per-slot DSP state, for the comm (channel 1) render in per-listener routing. The comm
-// stream is a separate IIR/phase context from the primary (channel 0) team/proximity stream so the
-// two renders of one talker frame don't trample each other's filter delay lines. Reset in lockstep
-// with g_PlayerEffectState (talk-start / disconnect / level change). Main-thread only.
-static PlayerEffectState g_CommEffectState[MAX_PLAYERS];
+static constexpr int kMaxVoiceChannels = 4;
+
+static inline int NormalizeVoiceChannel(int nChannel)
+{
+	return (nChannel >= 0 && nChannel < kMaxVoiceChannels) ? nChannel : 0;
+}
+
+// Unique per-(slot, channel) SteamID64 (universe=1, type=1, instance=1,
+// account=0x7FFF0000 + (slot + 1) + (channel << 8)) so concurrent FX streams
+// and multi-channel renders never collide on one client-side SteamVoice decoder.
+static inline uint64_t MakeChannelSteamID(int nPlayerSlot, int nChannel)
+{
+	return 0x011000017FFF0000ULL
+		| (uint64_t)((nPlayerSlot + 1) & 0xFF)
+		| ((uint64_t)(nChannel & 0xFF) << 8);
+}
+
+// Keyed by [player slot][channel]. Only ever touched on the main thread (the live
+// SV_BroadcastVoiceData -> PreProcessVoiceChat -> sync ApplyEffect / ApplyEffectChannel path).
+// Channel 0 is the primary/team stream; channel 1 is comm (radio/phone); channels 2..3 allow
+// independent occlusion/muffle renders without trampling each other's IIR/phase delay lines.
+// Reset in lockstep on talk-start / disconnect / level change. Main-thread only.
+static PlayerEffectState g_ChannelEffectState[MAX_PLAYERS][kMaxVoiceChannels];
+
+static inline PlayerEffectState* GetChannelEffectState(int nPlayerSlot, int nChannel)
+{
+	if (nPlayerSlot < 0 || nPlayerSlot >= MAX_PLAYERS)
+		return nullptr;
+
+	return &g_ChannelEffectState[nPlayerSlot][NormalizeVoiceChannel(nChannel)];
+}
 
 static inline void ResetStageState(EffectStageState& s)
 {
@@ -1530,46 +1553,46 @@ static inline void ResetPlayerEffectState(PlayerEffectState& state)
 		ResetStageState(state.stages[i]);
 }
 
-// Called on talk-start / disconnect / level change to clear a slot's filter state.
+// Called on talk-start / disconnect / level change to clear all channel filter states for a slot.
 static void ResetPlayerEffectState(int nPlayerSlot)
 {
 	if (nPlayerSlot < 0 || nPlayerSlot >= MAX_PLAYERS)
 		return;
 
-	ResetPlayerEffectState(g_PlayerEffectState[nPlayerSlot]);
-	ResetPlayerEffectState(g_CommEffectState[nPlayerSlot]); // comm (channel 1) render state
+	for (int ch = 0; ch < kMaxVoiceChannels; ++ch)
+		ResetPlayerEffectState(g_ChannelEffectState[nPlayerSlot][ch]);
 }
 
 /*
- * Per-player-slot opus codec for the LIVE (main-thread) FX path.
+ * Per-player-slot, per-channel opus codecs for the LIVE (main-thread) FX path.
  *
  * The voice re-encode/decode goes through an Opus_FrameDecoder which holds STATEFUL opus
  * encoder/decoder objects plus monotonic per-frame sequence counters (m_encodeSeq / m_seq).
- * The default codec (g_pOpusDecoder) is a single thread_local instance, so on the main thread
- * ALL talkers would share it: with 2+ concurrent FX talkers their frames interleave through one
- * encoder+decoder, polluting opus inter-frame prediction and making each talker's wire sequence
- * numbers non-contiguous -> every other frame looks "lost" to clients and triggers PLC
- * concealment. Giving each player slot its own codec makes every talker an independent stream,
- * exactly like the working single-talker case.
+ * Giving each (player slot, channel) its own codec makes every concurrent talker and every
+ * simultaneous per-listener render (0 = primary/team, 1 = comm, 2..3 = occlusion tiers) an
+ * independent opus stream with contiguous sequence numbers.
  *
- * Main-thread-only (the live SV_BroadcastVoiceData path). Worker-thread effect jobs (async /
- * offline VoiceStream) keep using the thread_local g_pOpusDecoder, which is already per-thread.
+ * Main-thread-only (the live SV_BroadcastVoiceData path). Worker-thread effect jobs keep their
+ * own worker-owned codecs (ThreadedVoiceFX) or thread_local g_pOpusDecoder (offline VoiceStream).
  * Lazily created, freed on disconnect / level change / shutdown.
  */
-static SteamOpus::Opus_FrameDecoder* g_pLiveCodecs[MAX_PLAYERS] = { nullptr };
-// Second per-slot codec for per-listener comm routing (radio/phone) -- see the long note at
-// GetCommCodec below. Declared here so FreeLiveCodec can release it alongside the primary codec.
-static SteamOpus::Opus_FrameDecoder* g_pCommCodecs[MAX_PLAYERS] = { nullptr };
+static SteamOpus::Opus_FrameDecoder* g_pChannelCodecs[MAX_PLAYERS][kMaxVoiceChannels] = {};
 
-static IVoiceCodec* GetLiveCodec(int nPlayerSlot)
+static IVoiceCodec* GetChannelCodec(int nPlayerSlot, int nChannel)
 {
 	if (nPlayerSlot < 0 || nPlayerSlot >= MAX_PLAYERS)
 		return nullptr; // caller falls back to the shared thread_local codec
 
-	if (!g_pLiveCodecs[nPlayerSlot])
-		g_pLiveCodecs[nPlayerSlot] = new SteamOpus::Opus_FrameDecoder();
+	const int ch = NormalizeVoiceChannel(nChannel);
+	if (!g_pChannelCodecs[nPlayerSlot][ch])
+		g_pChannelCodecs[nPlayerSlot][ch] = new SteamOpus::Opus_FrameDecoder();
 
-	return g_pLiveCodecs[nPlayerSlot];
+	return g_pChannelCodecs[nPlayerSlot][ch];
+}
+
+static IVoiceCodec* GetLiveCodec(int nPlayerSlot)
+{
+	return GetChannelCodec(nPlayerSlot, 0);
 }
 
 static void FreeLiveCodec(int nPlayerSlot)
@@ -1577,37 +1600,14 @@ static void FreeLiveCodec(int nPlayerSlot)
 	if (nPlayerSlot < 0 || nPlayerSlot >= MAX_PLAYERS)
 		return;
 
-	if (g_pLiveCodecs[nPlayerSlot])
+	for (int ch = 0; ch < kMaxVoiceChannels; ++ch)
 	{
-		delete g_pLiveCodecs[nPlayerSlot];
-		g_pLiveCodecs[nPlayerSlot] = nullptr;
+		if (g_pChannelCodecs[nPlayerSlot][ch])
+		{
+			delete g_pChannelCodecs[nPlayerSlot][ch];
+			g_pChannelCodecs[nPlayerSlot][ch] = nullptr;
+		}
 	}
-
-	if (g_pCommCodecs[nPlayerSlot])
-	{
-		delete g_pCommCodecs[nPlayerSlot];
-		g_pCommCodecs[nPlayerSlot] = nullptr;
-	}
-}
-
-// Second per-slot codec, used for per-listener comm routing (radio/phone). A single talker frame
-// can need TWO different effect renders simultaneously -- e.g. proximity listeners hear the
-// talker's in-person team FX while radio recipients hear a radio-processed version. Each render is
-// an independent opus stream; encoding both through ONE codec would interleave two different audio
-// contents through one encoder, making each listener's wire sequence numbers non-contiguous ->
-// every other frame triggers PLC concealment (the exact bug GetLiveCodec fixes for concurrent
-// talkers). So the comm render gets its own per-slot codec, fully independent of the primary
-// (team/proximity) stream's g_pLiveCodecs codec. Freed in lockstep with the live codec
-// (FreeLiveCodec). The array itself is declared up next to g_pLiveCodecs.
-static IVoiceCodec* GetCommCodec(int nPlayerSlot)
-{
-	if (nPlayerSlot < 0 || nPlayerSlot >= MAX_PLAYERS)
-		return nullptr; // caller falls back to the shared thread_local codec
-
-	if (!g_pCommCodecs[nPlayerSlot])
-		g_pCommCodecs[nPlayerSlot] = new SteamOpus::Opus_FrameDecoder();
-
-	return g_pCommCodecs[nPlayerSlot];
 }
 
 static void FreeAllLiveCodecs()
@@ -2179,7 +2179,7 @@ static void VoiceEffect(VoiceEffectJob*& pJob)
 			int slot = pJob->pVoiceData->iPlayerSlot; // uint8_t -> always >= 0
 			if (!pJob->bAsync && slot < MAX_PLAYERS)
 			{
-				pState = &g_PlayerEffectState[slot];
+				pState = GetChannelEffectState(slot, 0);
 				pCodec = GetLiveCodec(slot); // per-talker codec on the live main-thread path
 			} else {
 				ResetPlayerEffectState(localState);
@@ -2499,36 +2499,66 @@ static void hook_SV_BroadcastVoiceData(IClient* pClient, int nBytes, char* data,
 //
 // Correctness model (this is the whole point -- it avoids the 3 failure modes of HolyLib's
 // generic async path):
-//   * Per-player WORKER AFFINITY (slot % N). Every frame for a given player is handled by the
-//     SAME worker, in FIFO order. That worker therefore has EXCLUSIVE, lock-free access to that
-//     player's opus codec (g_codecs[slot]) and IIR/ring-mod filter state (g_state[slot]) -> no
-//     data race, no shared-codec opus corruption, and frame ORDER is preserved.
-//   * Only decode/DSP/encode run on the worker. The actual SV_BroadcastVoiceData runs on the
-//     MAIN thread in LuaThink (DrainAndBroadcast), where Source networking is safe. Adds at most
-//     ~1 tick of latency (imperceptible for voice).
+//   * Per-player WORKER AFFINITY (slot % N). Every frame for a given player (across all channels
+//     0..kMaxChannels-1 as well as disconnect teardown) is handled by the SAME worker, in FIFO
+//     order. That worker therefore has EXCLUSIVE, lock-free access to that player's decode codec
+//     (g_decodeCodecs[slot]), per-channel encode codecs (g_encodeCodecs[slot][ch]), and
+//     per-channel IIR/ring-mod/echo/pitch filter states (g_state[slot][ch]) -> no data race,
+//     no shared-codec opus corruption, and frame ORDER is preserved.
+//   * Decode-once multi-channel split: a frame needing multiple per-listener renders (e.g.
+//     team FX on ch 0, radio on ch 1, light/heavy wall muffle on ch 2/3) is Opus-decoded ONCE
+//     into the worker's PCM scratch, then rendered and encoded per channel with an optional
+//     unique per-(slot, channel) SteamID header stamped directly in C++.
+//   * Only decode/DSP/encode run on the worker. Actual SV_BroadcastVoiceData / SendNetMsg calls
+//     run on the MAIN thread in LuaThink (DrainAndBroadcast), where Source networking is safe.
+//     Recipients are snapshotted as (slot, userId, fromSlot, proximity) value tuples -- never raw
+//     CBaseClient* pointers -- and validated against IsConnected() + GetUserID() before send.
 //   * Codec/state for a slot are created, used and freed ONLY by its owning worker (free is sent
-//     as an in-band job on disconnect), so the main thread never touches them while a worker might.
+//     as an in-band job on disconnect, never dropped by backpressure), so the main thread never
+//     touches them while a worker might.
 // ===========================================================================================
 namespace ThreadedVoiceFX
 {
+	static constexpr int kMaxChannels = VoiceEffects::kMaxVoiceChannels;
+	static constexpr size_t kMaxQueuePerWorker = 64; // backpressure cap (~1.2s at 50 voice pkts/s)
+
+	struct VoiceTarget
+	{
+		uint8_t clientSlot = 0; // recipient slot in svs.clients
+		int userId = 0;         // verified against cl->GetUserID() before SendNetMsg
+		uint8_t fromSlot = 0;   // SVC_VoiceData::m_nFromClient (talker slot or re-slotted holder)
+		bool proximity = true;
+	};
+
+	struct RenderSpec
+	{
+		uint8_t channel = 0;
+		bool resetFirst = false;     // channel idle >0.5s -> zero this channel's DSP state
+		bool stampChannelID = false; // true -> MakeChannelSteamID(slot, channel); false -> fakeSteamID
+		int nEffects = 0;
+		VoiceEffects::VoiceEffectData effects[VoiceEffects::MAX_VOICE_EFFECT_CHAIN];
+		std::vector<VoiceTarget> targets;
+		// filled by the worker:
+		std::vector<char> out;
+	};
+
 	struct FXJob
 	{
 		int slot = 0;
-		int inLen = 0;
-		char in[g_nCompressedSize];
-		VoiceEffects::VoiceEffectData effects[VoiceEffects::MAX_VOICE_EFFECT_CHAIN];
-		int nEffects = 0;
-		bool resetFirst = false; // new talk burst -> zero the filter state before this frame
-		bool freeSlot = false;   // teardown marker: free this slot's codec+state, do not broadcast
+		int talkerUserId = 0;      // verified on broadcastAll path to avoid slot-reuse races
+		bool freeSlot = false;     // teardown marker: free this slot's codecs+states, do not broadcast
+		bool broadcastAll = false; // true => ApplyEffectThreaded (renders[0] -> SV_BroadcastVoiceData)
+		std::vector<char> in;
+		std::vector<RenderSpec> renders;
 		// filled by the worker:
-		int outLen = 0;
-		char out[g_nCompressedSize];
 		bool broadcast = false;
 	};
 
 	static const int kMaxWorkers = 8;
-	static SteamOpus::Opus_FrameDecoder* g_codecs[MAX_PLAYERS] = { nullptr }; // worker-owned (per slot)
-	static VoiceEffects::PlayerEffectState g_state[MAX_PLAYERS];              // worker-owned (per slot)
+	// Worker-owned per-slot state (accessed exclusively by g_workers[slot % g_nWorkers] while running).
+	static SteamOpus::Opus_FrameDecoder* g_decodeCodecs[MAX_PLAYERS] = { nullptr };
+	static SteamOpus::Opus_FrameDecoder* g_encodeCodecs[MAX_PLAYERS][kMaxChannels] = {};
+	static VoiceEffects::PlayerEffectState g_state[MAX_PLAYERS][kMaxChannels];
 
 	struct Worker
 	{
@@ -2536,7 +2566,9 @@ namespace ThreadedVoiceFX
 		std::mutex m;
 		std::condition_variable cv;
 		std::deque<FXJob*> q;
-		char pcm[g_pDataBufferSize]; // worker-local decode scratch
+		char pcm[g_pDataBufferSize];        // worker-local decoded PCM
+		char workPcm[g_pDataBufferSize];    // worker-local per-channel scratch when nRenders > 1
+		char outScratch[g_nCompressedSize]; // worker-local compressed output scratch
 	};
 	static Worker g_workers[kMaxWorkers];
 	static int g_nWorkers = 0;
@@ -2545,7 +2577,7 @@ namespace ThreadedVoiceFX
 	static std::mutex g_doneM;
 	static std::deque<FXJob*> g_done; // completed jobs awaiting main-thread broadcast (per-player order preserved)
 
-	static double g_lastEnqueue[MAX_PLAYERS] = { 0 }; // main-thread only: burst-start detection
+	static double g_lastEnqueue[MAX_PLAYERS][kMaxChannels] = {}; // main-thread only: per-channel burst-start detection
 
 	static void ProcessOne(Worker& w, FXJob* job)
 	{
@@ -2555,42 +2587,96 @@ namespace ThreadedVoiceFX
 
 		if (job->freeSlot)
 		{
-			if (g_codecs[slot]) { delete g_codecs[slot]; g_codecs[slot] = nullptr; }
-			VoiceEffects::ResetPlayerEffectState(g_state[slot]);
+			if (g_decodeCodecs[slot]) { delete g_decodeCodecs[slot]; g_decodeCodecs[slot] = nullptr; }
+			for (int ch = 0; ch < kMaxChannels; ++ch)
+			{
+				if (g_encodeCodecs[slot][ch]) { delete g_encodeCodecs[slot][ch]; g_encodeCodecs[slot][ch] = nullptr; }
+				VoiceEffects::ResetPlayerEffectState(g_state[slot][ch]);
+			}
 			job->broadcast = false;
 			return;
 		}
 
-		if (!g_codecs[slot])
-			g_codecs[slot] = new SteamOpus::Opus_FrameDecoder();
-		SteamOpus::Opus_FrameDecoder* codec = g_codecs[slot];
-
-		if (job->resetFirst)
-			VoiceEffects::ResetPlayerEffectState(g_state[slot]);
-
-		int nbytes = SteamVoice::DecompressIntoBuffer(codec, job->in, job->inLen, w.pcm, g_pDataBufferSize);
-		if (nbytes <= 0)
+		if (job->renders.empty() || job->in.empty())
 		{
-			// Degenerate/near-silent frame (too small to hold a valid opus chunk). Pass the original
-			// bytes through unmodified, exactly like the sync path's ProcessVoiceData-on-failure.
-			memcpy(job->out, job->in, job->inLen);
-			job->outLen = job->inLen;
+			job->broadcast = false;
+			return;
+		}
+
+		bool anyEffect = false;
+		for (const RenderSpec& rd : job->renders)
+		{
+			if (rd.nEffects > 0)
+			{
+				anyEffect = true;
+				break;
+			}
+		}
+
+		if (!anyEffect)
+		{
+			for (RenderSpec& rd : job->renders)
+				rd.out = job->in;
 			job->broadcast = true;
 			return;
 		}
 
-		int16_t* samples = (int16_t*)w.pcm;
-		int nSamples = nbytes / (int)sizeof(int16_t);
-		for (int i = 0; i < job->nEffects && i < VoiceEffects::MAX_VOICE_EFFECT_CHAIN; ++i)
-			VoiceEffects::ApplySingleEffect(samples, nSamples, job->effects[i], g_state[slot].stages[i]);
+		if (!g_decodeCodecs[slot])
+			g_decodeCodecs[slot] = new SteamOpus::Opus_FrameDecoder();
 
-		int outBytes = SteamVoice::CompressIntoBuffer(fakeSteamID, codec, w.pcm, nbytes, job->out, g_nCompressedSize, SAMPLERATE_GMOD_OPUS);
-		if (outBytes <= 0)
+		int nbytes = SteamVoice::DecompressIntoBuffer(
+			g_decodeCodecs[slot], job->in.data(), (int)job->in.size(), w.pcm, g_pDataBufferSize
+		);
+		if (nbytes <= 0)
 		{
-			memcpy(job->out, job->in, job->inLen); // re-encode failed -> fall back to original
-			job->outLen = job->inLen;
-		} else {
-			job->outLen = outBytes;
+			// Degenerate/near-silent frame (too small to hold a valid opus chunk). Pass the original
+			// bytes through unmodified, exactly like the sync path's ProcessVoiceData-on-failure.
+			for (RenderSpec& rd : job->renders)
+				rd.out = job->in;
+			job->broadcast = true;
+			return;
+		}
+
+		const int nSamples = nbytes / (int)sizeof(int16_t);
+		const size_t nRenders = job->renders.size();
+		for (size_t r = 0; r < nRenders; ++r)
+		{
+			RenderSpec& rd = job->renders[r];
+			if (rd.nEffects <= 0)
+			{
+				rd.out = job->in;
+				continue;
+			}
+
+			const int ch = VoiceEffects::NormalizeVoiceChannel(rd.channel);
+			if (rd.resetFirst)
+				VoiceEffects::ResetPlayerEffectState(g_state[slot][ch]);
+
+			// Reuse w.pcm in-place on the final render; copy into w.workPcm when later renders still need raw PCM.
+			char* pcmBuf = (r + 1 < nRenders) ? w.workPcm : w.pcm;
+			if (pcmBuf != w.pcm)
+				memcpy(pcmBuf, w.pcm, (size_t)nbytes);
+
+			int16_t* samples = (int16_t*)pcmBuf;
+			for (int i = 0; i < rd.nEffects && i < VoiceEffects::MAX_VOICE_EFFECT_CHAIN; ++i)
+				VoiceEffects::ApplySingleEffect(samples, nSamples, rd.effects[i], g_state[slot][ch].stages[i]);
+
+			if (!g_encodeCodecs[slot][ch])
+				g_encodeCodecs[slot][ch] = new SteamOpus::Opus_FrameDecoder();
+
+			const uint64_t steamId = rd.stampChannelID
+				? VoiceEffects::MakeChannelSteamID(slot, ch)
+				: fakeSteamID;
+
+			int outBytes = SteamVoice::CompressIntoBuffer(
+				steamId, g_encodeCodecs[slot][ch],
+				pcmBuf, nbytes,
+				w.outScratch, g_nCompressedSize, SAMPLERATE_GMOD_OPUS
+			);
+			if (outBytes <= 0)
+				rd.out = job->in; // re-encode failed -> fall back to original
+			else
+				rd.out.assign(w.outScratch, w.outScratch + outBytes);
 		}
 		job->broadcast = true;
 	}
@@ -2630,17 +2716,18 @@ namespace ThreadedVoiceFX
 
 	static void StopWorkers()
 	{
-		if (!g_run.load())
-			return;
-		g_run.store(false);
-		for (int i = 0; i < g_nWorkers; ++i)
-			g_workers[i].cv.notify_all();
-		for (int i = 0; i < g_nWorkers; ++i)
-			if (g_workers[i].th.joinable())
-				g_workers[i].th.join();
+		if (g_run.load())
+		{
+			g_run.store(false);
+			for (int i = 0; i < g_nWorkers; ++i)
+				g_workers[i].cv.notify_all();
+			for (int i = 0; i < g_nWorkers; ++i)
+				if (g_workers[i].th.joinable())
+					g_workers[i].th.join();
+		}
 
 		// Workers are stopped -> safe to free everything from the main thread.
-		for (int i = 0; i < g_nWorkers; ++i)
+		for (int i = 0; i < kMaxWorkers; ++i)
 		{
 			for (FXJob* j : g_workers[i].q) delete j;
 			g_workers[i].q.clear();
@@ -2652,59 +2739,113 @@ namespace ThreadedVoiceFX
 		}
 		for (int i = 0; i < MAX_PLAYERS; ++i)
 		{
-			if (g_codecs[i]) { delete g_codecs[i]; g_codecs[i] = nullptr; }
+			if (g_decodeCodecs[i]) { delete g_decodeCodecs[i]; g_decodeCodecs[i] = nullptr; }
+			for (int ch = 0; ch < kMaxChannels; ++ch)
+			{
+				if (g_encodeCodecs[i][ch]) { delete g_encodeCodecs[i][ch]; g_encodeCodecs[i][ch] = nullptr; }
+				VoiceEffects::ResetPlayerEffectState(g_state[i][ch]);
+				g_lastEnqueue[i][ch] = 0.0;
+			}
 		}
 	}
 
-	// Main thread. Snapshots the compressed packet + effect chain and queues it to the slot's worker.
-	static bool Enqueue(int slot, const char* data, int len, const VoiceEffects::VoiceEffectData* fx, int nfx)
+	static inline bool ShouldResetChannel(int slot, int ch, double now)
 	{
-		if (!IsRealPlayerSlot(slot) || nfx <= 0)
-			return false;
-		if (len <= 0 || len > g_nCompressedSize)
-			return false; // oversized/empty packet -> skip FX (extremely rare; engine still sent nothing extra)
+		double last = g_lastEnqueue[slot][ch];
+		double delta = now - last;
+		g_lastEnqueue[slot][ch] = now;
+		return (last == 0.0 || delta > 0.5 || delta < 0.0);
+	}
 
-		EnsureWorkers();
-
-		FXJob* j = new FXJob();
-		j->slot = slot;
-		j->inLen = len;
-		memcpy(j->in, data, len);
-		j->nEffects = (nfx > VoiceEffects::MAX_VOICE_EFFECT_CHAIN) ? VoiceEffects::MAX_VOICE_EFFECT_CHAIN : nfx;
-		for (int i = 0; i < j->nEffects; ++i)
-			j->effects[i] = fx[i];
-
-		double now = gpGlobals->curtime;
-		if (now - g_lastEnqueue[slot] > 0.5) // gap since last frame -> treat as a fresh talk burst
-			j->resetFirst = true;
-		g_lastEnqueue[slot] = now;
-
+	static bool PushJob(int slot, FXJob* j, bool enforceBackpressure)
+	{
 		Worker& w = g_workers[slot % g_nWorkers];
 		{
 			std::lock_guard<std::mutex> lk(w.m);
+			if (enforceBackpressure && w.q.size() >= kMaxQueuePerWorker)
+			{
+				delete j;
+				return false;
+			}
 			w.q.push_back(j);
 		}
 		w.cv.notify_one();
 		return true;
 	}
 
-	// Main thread. Queue an in-band teardown so the owning worker frees this slot's codec/state.
+	// Main thread. Legacy single-channel broadcastAll enqueue (voicechat.ApplyEffectThreaded).
+	static bool Enqueue(int slot, int talkerUserId, const char* data, int len, const VoiceEffects::VoiceEffectData* fx, int nfx)
+	{
+		if (!IsRealPlayerSlot(slot) || nfx <= 0)
+			return false;
+		if (!data || len <= 0 || len > g_nCompressedSize)
+			return false; // oversized/empty packet -> skip FX
+
+		EnsureWorkers();
+
+		FXJob* j = new FXJob();
+		j->slot = slot;
+		j->talkerUserId = talkerUserId;
+		j->broadcastAll = true;
+		j->in.assign(data, data + len);
+
+		j->renders.resize(1);
+		RenderSpec& rd = j->renders[0];
+		rd.channel = 0;
+		rd.stampChannelID = false;
+		rd.nEffects = (nfx > VoiceEffects::MAX_VOICE_EFFECT_CHAIN) ? VoiceEffects::MAX_VOICE_EFFECT_CHAIN : nfx;
+		for (int i = 0; i < rd.nEffects; ++i)
+			rd.effects[i] = fx[i];
+		rd.resetFirst = ShouldResetChannel(slot, 0, gpGlobals->curtime);
+
+		return PushJob(slot, j, true);
+	}
+
+	// Main thread. Multi-channel targeted split enqueue (voicechat.BroadcastSplitThreaded).
+	static bool EnqueueSplit(int slot, const char* data, int len, std::vector<RenderSpec>&& renders)
+	{
+		if (!IsRealPlayerSlot(slot) || renders.empty())
+			return false;
+		if (!data || len <= 0 || len > g_nCompressedSize)
+			return false;
+
+		EnsureWorkers();
+
+		FXJob* j = new FXJob();
+		j->slot = slot;
+		j->broadcastAll = false;
+		j->in.assign(data, data + len);
+		j->renders = std::move(renders);
+
+		const double now = gpGlobals->curtime;
+		for (RenderSpec& rd : j->renders)
+		{
+			const int ch = VoiceEffects::NormalizeVoiceChannel(rd.channel);
+			rd.channel = (uint8_t)ch;
+			if (rd.nEffects > 0)
+				rd.resetFirst = ShouldResetChannel(slot, ch, now);
+		}
+
+		return PushJob(slot, j, true);
+	}
+
+	// Main thread. Queue an in-band teardown so the owning worker frees this slot's codecs/states.
+	// Never dropped by backpressure so disconnects always release resources cleanly.
 	static void FreeSlot(int slot)
 	{
-		if (slot < 0 || slot >= MAX_PLAYERS || !g_run.load())
+		if (slot < 0 || slot >= MAX_PLAYERS)
+			return;
+		for (int ch = 0; ch < kMaxChannels; ++ch)
+			g_lastEnqueue[slot][ch] = 0.0;
+		if (!g_run.load())
 			return;
 		FXJob* j = new FXJob();
 		j->slot = slot;
 		j->freeSlot = true;
-		Worker& w = g_workers[slot % g_nWorkers];
-		{
-			std::lock_guard<std::mutex> lk(w.m);
-			w.q.push_back(j);
-		}
-		w.cv.notify_one();
+		PushJob(slot, j, false);
 	}
 
-	// Main thread (LuaThink). Broadcast every finished frame in order via the engine trampoline.
+	// Main thread (LuaThink). Broadcast every finished frame in order.
 	static void DrainAndBroadcast()
 	{
 		std::deque<FXJob*> done;
@@ -2718,14 +2859,45 @@ namespace ThreadedVoiceFX
 		const bool bValidDetour = DETOUR_ISVALID(detour_SV_BroadcastVoiceData);
 		for (FXJob* j : done)
 		{
-			if (j->broadcast && bValidDetour)
+			if (j->broadcast)
 			{
-				CBaseClient* cl = Util::GetClientByIndex(j->slot);
-				if (cl && cl->IsConnected())
+				if (j->broadcastAll)
 				{
-					detour_SV_BroadcastVoiceData.GetTrampoline<Symbols::SV_BroadcastVoiceData>()(
-						(IClient*)cl, j->outLen, j->out, 0
-					);
+					if (bValidDetour && !j->renders.empty() && !j->renders[0].out.empty())
+					{
+						CBaseClient* cl = Util::GetClientByIndex(j->slot);
+						if (cl && cl->IsConnected()
+							&& (j->talkerUserId == 0 || cl->GetUserID() == j->talkerUserId))
+						{
+							detour_SV_BroadcastVoiceData.GetTrampoline<Symbols::SV_BroadcastVoiceData>()(
+								(IClient*)cl, (int)j->renders[0].out.size(), j->renders[0].out.data(), 0
+							);
+						}
+					}
+				}
+				else
+				{
+					for (RenderSpec& rd : j->renders)
+					{
+						if (rd.out.empty() || rd.targets.empty())
+							continue;
+
+						for (const VoiceTarget& t : rd.targets)
+						{
+							CBaseClient* cl = Util::GetClientByIndex(t.clientSlot);
+							if (!cl || !cl->IsConnected() || cl->GetUserID() != t.userId)
+								continue;
+
+							SVC_VoiceData voiceData;
+							voiceData.m_nFromClient = t.fromSlot;
+							voiceData.m_nLength = (int)rd.out.size() * 8; // In Bits...
+							voiceData.m_DataOut = rd.out.data();
+							voiceData.m_bProximity = t.proximity;
+							voiceData.m_xuid = 0;
+
+							cl->SendNetMsg(voiceData);
+						}
+					}
 				}
 			}
 			delete j;
@@ -2815,20 +2987,12 @@ LUA_FUNCTION_STATIC(voicechat_BroadcastVoiceData)
 // voicechat.BroadcastVoiceDataChannel(VoiceData, recipientTable, channel)
 //
 // Like BroadcastVoiceData, but re-encodes through a per-talker-slot codec selected by `channel`
-// instead of the shared thread_local codec. This is what makes per-listener comm routing possible:
-// a single talker frame can be broadcast as TWO independent streams in the same tick -- e.g. the
-// in-person/team FX to proximity listeners on channel 0 and a radio-processed copy to radio
-// recipients on channel 1 -- without the two encodes polluting each other's opus sequence numbers
-// (which would cause PLC concealment every other frame). See GetCommCodec.
+// (0..kMaxVoiceChannels-1) instead of the shared thread_local codec. This lets a single talker
+// frame be broadcast as up to 4 independent opus streams in the same tick (0 = primary/team,
+// 1 = comm radio/phone, 2..3 = occlusion/muffle tiers) without interleaving their sequence numbers.
 //
-//   channel 0 -> g_pLiveCodecs[slot]  (the primary/proximity stream; same codec ProcessVoiceData
-//                                       uses, so a talker's in-person voice stays one continuous
-//                                       stream whether or not they are also on comms this tick)
-//   channel 1 -> g_pCommCodecs[slot]  (the comm/radio/phone stream)
-//
-// A recipient table is REQUIRED -- comm routing is always targeted. The VoiceData's bProximity
-// flag is honored (set it false for radio/phone so the client plays it flat/2D, true for the
-// in-person stream so it stays positional).
+// A recipient table is REQUIRED -- channel routing is always targeted. The VoiceData's bProximity
+// flag is honored (false for flat/2D radio/phone/meetings, true for 3D positional proximity).
 LUA_FUNCTION_STATIC(voicechat_BroadcastVoiceDataChannel)
 {
 	VoiceData* pData = Get_VoiceData(LUA, 1, true);
@@ -2841,9 +3005,7 @@ LUA_FUNCTION_STATIC(voicechat_BroadcastVoiceDataChannel)
 	LUA->CheckType(2, GarrysMod::Lua::Type::Table);
 	int channel = (int)LUA->CheckNumberOpt(3, 0);
 
-	IVoiceCodec* pCodec = (channel == 1)
-		? VoiceEffects::GetCommCodec(pData->iPlayerSlot)
-		: VoiceEffects::GetLiveCodec(pData->iPlayerSlot);
+	IVoiceCodec* pCodec = VoiceEffects::GetChannelCodec(pData->iPlayerSlot, channel);
 
 	SVC_VoiceData voiceData;
 	voiceData.m_nFromClient = pData->iPlayerSlot;
@@ -3392,6 +3554,100 @@ static bool ParseVoiceEffectTable(GarrysMod::Lua::ILuaInterface* LUA, int idx, V
 	return false;
 }
 
+// Parses EITHER a single { EffectName = ... } table OR an array of them at stack index `idx`.
+// Leaves the stack balanced and returns the number of parsed effects (0..maxEffects).
+static int ParseVoiceEffectChain(GarrysMod::Lua::ILuaInterface* LUA, int idx, VoiceEffects::VoiceEffectData* out, int maxEffects)
+{
+	if (idx < 0)
+		idx = LUA->Top() + idx + 1;
+
+	if (!LUA->IsType(idx, GarrysMod::Lua::Type::Table))
+		return 0;
+
+	int nEffects = 0;
+	LUA->GetField(idx, "EffectName");
+	bool bSingleEffect = LUA->IsType(-1, GarrysMod::Lua::Type::String);
+	LUA->Pop(1);
+
+	if (bSingleEffect)
+	{
+		if (maxEffects > 0 && ParseVoiceEffectTable(LUA, idx, out[0]))
+			nEffects = 1;
+	} else {
+		int nEntries = LUA->ObjLen(idx);
+		for (int i = 1; i <= nEntries && nEffects < maxEffects; ++i)
+		{
+			LUA->PushNumber(i);
+			LUA->RawGet(idx);
+			if (LUA->IsType(-1, GarrysMod::Lua::Type::Table))
+			{
+				int top = LUA->Top();
+				if (ParseVoiceEffectTable(LUA, top, out[nEffects]))
+					++nEffects;
+			}
+			LUA->Pop(1);
+		}
+	}
+
+	return nEffects;
+}
+
+static bool GetOptionalBoolField(GarrysMod::Lua::ILuaInterface* LUA, int tblIdx, const char* field, bool fallback)
+{
+	LUA->GetField(tblIdx, field);
+	bool v = LUA->IsType(-1, GarrysMod::Lua::Type::Bool) ? LUA->GetBool(-1) : fallback;
+	LUA->Pop(1);
+	return v;
+}
+
+static uint8_t ResolveOptionalFromSlot(GarrysMod::Lua::ILuaInterface* LUA, int tblIdx, uint8_t defaultSlot)
+{
+	uint8_t result = defaultSlot;
+	LUA->GetField(tblIdx, "from");
+	if (!LUA->IsType(-1, GarrysMod::Lua::Type::Nil))
+	{
+		int slot = Util::Get_ClientIndex(LUA, -1, false);
+		if (IsPlayerSlotInBounds(slot))
+			result = (uint8_t)slot;
+	}
+	LUA->Pop(1);
+	return result;
+}
+
+static void AppendVoiceTargets(
+	GarrysMod::Lua::ILuaInterface* LUA, int listIdx,
+	uint8_t fromSlot, bool proximity,
+	std::vector<ThreadedVoiceFX::VoiceTarget>& out)
+{
+	if (listIdx < 0)
+		listIdx = LUA->Top() + listIdx + 1;
+
+	if (!LUA->IsType(listIdx, GarrysMod::Lua::Type::Table))
+		return;
+
+	LUA->Push(listIdx);
+	LUA->PushNil();
+	while (LUA->Next(-2))
+	{
+		CBaseClient* pRecipient = Util::Get_Client(LUA, -1, false);
+		if (pRecipient && pRecipient->IsConnected())
+		{
+			int recipSlot = pRecipient->GetPlayerSlot();
+			if (IsPlayerSlotInBounds(recipSlot))
+			{
+				ThreadedVoiceFX::VoiceTarget t;
+				t.clientSlot = (uint8_t)recipSlot;
+				t.userId = pRecipient->GetUserID();
+				t.fromSlot = fromSlot;
+				t.proximity = proximity;
+				out.push_back(t);
+			}
+		}
+		LUA->Pop(1);
+	}
+	LUA->Pop(1);
+}
+
 LUA_FUNCTION_STATIC(voicechat_ApplyEffect)
 {
 	LuaVoiceModuleData* pData = GetVoiceChatLuaData(LUA);
@@ -3416,32 +3672,7 @@ LUA_FUNCTION_STATIC(voicechat_ApplyEffect)
 		pJob->pStreamData = Get_VoiceStream(LUA, 2, false);
 	}
 
-	// Argument 1 is EITHER a single effect table { EffectName = ... } OR an array of them
-	// { {EffectName=...}, {EffectName=...}, ... } applied in order. We detect a single effect
-	// by the presence of a string "EffectName" field at the top level.
-	LUA->GetField(1, "EffectName");
-	bool bSingleEffect = LUA->IsType(-1, GarrysMod::Lua::Type::String);
-	LUA->Pop(1);
-
-	if (bSingleEffect)
-	{
-		if (ParseVoiceEffectTable(LUA, 1, pJob->pEffects[0]))
-			pJob->nEffectCount = 1;
-	} else {
-		int nEntries = LUA->ObjLen(1);
-		for (int i = 1; i <= nEntries && pJob->nEffectCount < VoiceEffects::MAX_VOICE_EFFECT_CHAIN; ++i)
-		{
-			LUA->PushNumber(i);
-			LUA->RawGet(1);
-			if (LUA->IsType(-1, GarrysMod::Lua::Type::Table))
-			{
-				int top = LUA->Top(); // absolute index of the element we just pushed
-				if (ParseVoiceEffectTable(LUA, top, pJob->pEffects[pJob->nEffectCount]))
-					++pJob->nEffectCount;
-			}
-			LUA->Pop(1);
-		}
-	}
+	pJob->nEffectCount = ParseVoiceEffectChain(LUA, 1, pJob->pEffects, VoiceEffects::MAX_VOICE_EFFECT_CHAIN);
 
 	LUA->GetField(1, "ContinueOnFailure");
 	if (LUA->IsType(-1, GarrysMod::Lua::Type::Bool))
@@ -3482,34 +3713,8 @@ LUA_FUNCTION_STATIC(voicechat_ApplyEffectThreaded)
 	VoiceData* pData = Get_VoiceData(LUA, 2, true);
 	LUA->CheckType(3, GarrysMod::Lua::Type::Table);
 
-	// Parse the chain: argument 3 is EITHER a single { EffectName = ... } OR an array of them
-	// (mirrors voicechat_ApplyEffect's detection).
 	VoiceEffects::VoiceEffectData effects[VoiceEffects::MAX_VOICE_EFFECT_CHAIN];
-	int nEffects = 0;
-
-	LUA->GetField(3, "EffectName");
-	bool bSingleEffect = LUA->IsType(-1, GarrysMod::Lua::Type::String);
-	LUA->Pop(1);
-
-	if (bSingleEffect)
-	{
-		if (ParseVoiceEffectTable(LUA, 3, effects[0]))
-			nEffects = 1;
-	} else {
-		int nEntries = LUA->ObjLen(3);
-		for (int i = 1; i <= nEntries && nEffects < VoiceEffects::MAX_VOICE_EFFECT_CHAIN; ++i)
-		{
-			LUA->PushNumber(i);
-			LUA->RawGet(3);
-			if (LUA->IsType(-1, GarrysMod::Lua::Type::Table))
-			{
-				int top = LUA->Top();
-				if (ParseVoiceEffectTable(LUA, top, effects[nEffects]))
-					++nEffects;
-			}
-			LUA->Pop(1);
-		}
-	}
+	int nEffects = ParseVoiceEffectChain(LUA, 3, effects, VoiceEffects::MAX_VOICE_EFFECT_CHAIN);
 
 	// Snapshot the raw compressed packet via the public accessors (the members are private). The
 	// hook's VoiceData is unmodified here, so GetData()/GetLength() return the original bytes.
@@ -3521,61 +3726,185 @@ LUA_FUNCTION_STATIC(voicechat_ApplyEffectThreaded)
 		return 1;
 	}
 
-	LUA->PushBool(ThreadedVoiceFX::Enqueue(pClient->GetPlayerSlot(), raw, rawLen, effects, nEffects));
+	LUA->PushBool(ThreadedVoiceFX::Enqueue(
+		pClient->GetPlayerSlot(), pClient->GetUserID(), raw, rawLen, effects, nEffects
+	));
+	return 1;
+}
+
+// voicechat.BroadcastSplitThreaded(talker, voiceData, renders) -> boolean
+//
+// Off-main-thread multi-channel voice routing. Accepts up to kMaxVoiceChannels (4) independent
+// channel renders for one talker frame, Opus-decodes the packet ONCE on the talker's affinity
+// worker thread, runs each channel's DSP chain on its own persistent per-(slot, channel) filter
+// state, Opus-encodes each channel with its own encoder (and optional unique per-(slot, channel)
+// SteamID header), and sends the resulting SVC_VoiceData packets on the main thread in LuaThink.
+//
+// Each entry in `renders` is a table:
+//   {
+//     channel    = 0..3,         -- optional (default 0); channels must be unique within one call
+//     effect     = effectChain,  -- single {EffectName=...}, array of them, or nil for passthrough
+//     stamp      = true,         -- optional bool (default true): stamp unique per-(slot, channel) SteamID
+//     recipients = { ply, ... }, -- optional flat recipient list
+//     proximity  = true,         -- optional bool for `recipients` (default true = 3D)
+//     from       = plyOrSlot,    -- optional m_nFromClient override for `recipients` (default talker slot)
+//     targets    = {             -- optional grouped deliveries (e.g. flat + 3D LeakWires holders)
+//       { recipients = { ply, ... }, proximity = false, from = plyOrSlot }, ...
+//     },
+//   }
+//
+// Returns true if at least one render with connected recipients was queued; false otherwise
+// (empty/invalid recipients, oversized packet, or worker backpressure cap reached).
+LUA_FUNCTION_STATIC(voicechat_BroadcastSplitThreaded)
+{
+	CBaseClient* pClient = Util::Get_Client(LUA, 1, true);
+	VoiceData* pData = Get_VoiceData(LUA, 2, true);
+	LUA->CheckType(3, GarrysMod::Lua::Type::Table);
+
+	const int talkerSlot = pClient->GetPlayerSlot();
+	if (!IsRealPlayerSlot(talkerSlot))
+	{
+		LUA->ArgError(1, "Voice data can only be routed for a client in a real player slot");
+		return 0;
+	}
+
+	char* raw = pData->GetData();
+	int rawLen = pData->GetLength();
+	if (!raw || rawLen <= 0 || rawLen > g_nCompressedSize)
+	{
+		LUA->PushBool(false);
+		return 1;
+	}
+
+	const int nEntries = LUA->ObjLen(3);
+	if (nEntries <= 0)
+	{
+		LUA->PushBool(false);
+		return 1;
+	}
+
+	bool usedChannel[ThreadedVoiceFX::kMaxChannels] = {};
+	std::vector<ThreadedVoiceFX::RenderSpec> renders;
+	renders.reserve((size_t)MIN(nEntries, ThreadedVoiceFX::kMaxChannels));
+
+	for (int i = 1; i <= nEntries; ++i)
+	{
+		LUA->PushNumber(i);
+		LUA->RawGet(3);
+		if (!LUA->IsType(-1, GarrysMod::Lua::Type::Table))
+		{
+			LUA->Pop(1);
+			continue;
+		}
+		const int specIdx = LUA->Top();
+
+		int channel = 0;
+		LUA->GetField(specIdx, "channel");
+		if (LUA->IsType(-1, GarrysMod::Lua::Type::Number))
+			channel = (int)LUA->GetNumber(-1);
+		LUA->Pop(1);
+
+		if (channel < 0 || channel >= ThreadedVoiceFX::kMaxChannels)
+		{
+			LUA->Pop(1);
+			LUA->ArgError(3, "Render channel out of range (expected 0..3)");
+			return 0;
+		}
+		if (usedChannel[channel])
+		{
+			LUA->Pop(1);
+			LUA->ArgError(3, "Duplicate channel in BroadcastSplitThreaded renders");
+			return 0;
+		}
+
+		ThreadedVoiceFX::RenderSpec rd;
+		rd.channel = (uint8_t)channel;
+		rd.stampChannelID = GetOptionalBoolField(LUA, specIdx, "stamp", true);
+
+		LUA->GetField(specIdx, "effect");
+		if (LUA->IsType(-1, GarrysMod::Lua::Type::Table))
+			rd.nEffects = ParseVoiceEffectChain(LUA, -1, rd.effects, VoiceEffects::MAX_VOICE_EFFECT_CHAIN);
+		LUA->Pop(1);
+
+		const uint8_t defaultFrom = ResolveOptionalFromSlot(LUA, specIdx, (uint8_t)talkerSlot);
+		const bool defaultProx = GetOptionalBoolField(LUA, specIdx, "proximity", true);
+
+		LUA->GetField(specIdx, "recipients");
+		if (LUA->IsType(-1, GarrysMod::Lua::Type::Table))
+			AppendVoiceTargets(LUA, -1, defaultFrom, defaultProx, rd.targets);
+		LUA->Pop(1);
+
+		LUA->GetField(specIdx, "targets");
+		if (LUA->IsType(-1, GarrysMod::Lua::Type::Table))
+		{
+			const int targetsIdx = LUA->Top();
+			const int nGroups = LUA->ObjLen(targetsIdx);
+			for (int g = 1; g <= nGroups; ++g)
+			{
+				LUA->PushNumber(g);
+				LUA->RawGet(targetsIdx);
+				if (LUA->IsType(-1, GarrysMod::Lua::Type::Table))
+				{
+					const int grpIdx = LUA->Top();
+					const uint8_t grpFrom = ResolveOptionalFromSlot(LUA, grpIdx, defaultFrom);
+					const bool grpProx = GetOptionalBoolField(LUA, grpIdx, "proximity", defaultProx);
+
+					LUA->GetField(grpIdx, "recipients");
+					if (LUA->IsType(-1, GarrysMod::Lua::Type::Table))
+						AppendVoiceTargets(LUA, -1, grpFrom, grpProx, rd.targets);
+					LUA->Pop(1);
+				}
+				LUA->Pop(1);
+			}
+		}
+		LUA->Pop(1);
+
+		LUA->Pop(1); // pop renders[i]
+
+		if (!rd.targets.empty())
+		{
+			usedChannel[channel] = true;
+			renders.push_back(std::move(rd));
+		}
+	}
+
+	if (renders.empty())
+	{
+		LUA->PushBool(false);
+		return 1;
+	}
+
+	LUA->PushBool(ThreadedVoiceFX::EnqueueSplit(talkerSlot, raw, rawLen, std::move(renders)));
+	return 1;
+}
+
+LUA_FUNCTION_STATIC(voicechat_GetMaxChannels)
+{
+	LUA->PushNumber(VoiceEffects::kMaxVoiceChannels);
 	return 1;
 }
 
 // voicechat.ApplyEffectChannel(VoiceData, effectChain, channel)
 //
 // Like ApplyEffect, but routes the decode + (deferred) encode and the DSP filter state through a
-// per-talker-slot channel selected by `channel`, instead of always using the primary one. This is
-// what makes per-listener comm routing correct: a single talker frame can be rendered TWO different
-// ways in the same tick -- e.g. team FX for proximity listeners (channel 0) and radio FX for radio
-// recipients (channel 1) -- as two fully independent opus streams. Pair each render with
-// BroadcastVoiceDataChannel(VoiceData, recipients, channel) using the SAME channel so the deferred
-// encode picks the matching codec. Reusing ApplyEffect (always channel 0) for both renders would
-// run both through one encoder + one DSP state and corrupt each other (PLC every other frame +
-// smeared filters). Returns true on success.
+// per-talker-slot channel selected by `channel` (0..kMaxVoiceChannels-1), instead of always using
+// channel 0. Pair each render with BroadcastVoiceDataChannel(VoiceData, recipients, channel) using
+// the SAME channel so the deferred encode picks the matching codec. Returns true on success.
 //
-//   channel 0 -> g_pLiveCodecs[slot] + g_PlayerEffectState[slot]  (identical to ApplyEffect)
-//   channel 1 -> g_pCommCodecs[slot] + g_CommEffectState[slot]
+//   channel 0 -> primary/team proximity stream (identical to ApplyEffect)
+//   channel 1 -> comm stream (radio/phone)
+//   channel 2..3 -> independent occlusion/muffle streams
 //
-// Synchronous, main-thread only (mirrors the sync ApplyEffect path). Do NOT mix with the threaded
-// path for the same talker on the same frame.
+// Synchronous, main-thread only (mirrors the sync ApplyEffect path). Prefer BroadcastSplitThreaded
+// under high concurrency so Opus decode/DSP/encode stay off the main thread.
 LUA_FUNCTION_STATIC(voicechat_ApplyEffectChannel)
 {
 	VoiceData* pData = Get_VoiceData(LUA, 1, true);
 	LUA->CheckType(2, GarrysMod::Lua::Type::Table);
 	int channel = (int)LUA->CheckNumberOpt(3, 0);
 
-	// Parse the chain: argument 2 is EITHER a single { EffectName = ... } OR an array of them
-	// (mirrors voicechat_ApplyEffect / voicechat_ApplyEffectThreaded).
 	VoiceEffects::VoiceEffectData effects[VoiceEffects::MAX_VOICE_EFFECT_CHAIN];
-	int nEffects = 0;
-
-	LUA->GetField(2, "EffectName");
-	bool bSingleEffect = LUA->IsType(-1, GarrysMod::Lua::Type::String);
-	LUA->Pop(1);
-
-	if (bSingleEffect)
-	{
-		if (ParseVoiceEffectTable(LUA, 2, effects[0]))
-			nEffects = 1;
-	} else {
-		int nEntries = LUA->ObjLen(2);
-		for (int i = 1; i <= nEntries && nEffects < VoiceEffects::MAX_VOICE_EFFECT_CHAIN; ++i)
-		{
-			LUA->PushNumber(i);
-			LUA->RawGet(2);
-			if (LUA->IsType(-1, GarrysMod::Lua::Type::Table))
-			{
-				int top = LUA->Top();
-				if (ParseVoiceEffectTable(LUA, top, effects[nEffects]))
-					++nEffects;
-			}
-			LUA->Pop(1);
-		}
-	}
+	int nEffects = ParseVoiceEffectChain(LUA, 2, effects, VoiceEffects::MAX_VOICE_EFFECT_CHAIN);
 
 	if (nEffects <= 0)
 	{
@@ -3584,19 +3913,8 @@ LUA_FUNCTION_STATIC(voicechat_ApplyEffectChannel)
 	}
 
 	int slot = pData->iPlayerSlot; // uint8_t -> always >= 0
-	VoiceEffects::PlayerEffectState* pState = nullptr;
-	IVoiceCodec* pCodec = nullptr; // nullptr -> shared thread_local codec (invalid slot)
-	if (slot < MAX_PLAYERS)
-	{
-		if (channel == 1)
-		{
-			pState = &VoiceEffects::g_CommEffectState[slot];
-			pCodec = VoiceEffects::GetCommCodec(slot);
-		} else {
-			pState = &VoiceEffects::g_PlayerEffectState[slot];
-			pCodec = VoiceEffects::GetLiveCodec(slot);
-		}
-	}
+	VoiceEffects::PlayerEffectState* pState = VoiceEffects::GetChannelEffectState(slot, channel);
+	IVoiceCodec* pCodec = VoiceEffects::GetChannelCodec(slot, channel);
 
 	bool ok = VoiceEffects::ApplyVoiceEffectChain(pData, effects, nEffects, pState, pCodec);
 	LUA->PushBool(ok);
@@ -3772,6 +4090,8 @@ void CVoiceChatModule::LuaInit(GarrysMod::Lua::ILuaInterface* pLua, bool bServer
 		Util::AddFunc(pLua, voicechat_ApplyEffect, "ApplyEffect");
 		Util::AddFunc(pLua, voicechat_ApplyEffectThreaded, "ApplyEffectThreaded");
 		Util::AddFunc(pLua, voicechat_ApplyEffectChannel, "ApplyEffectChannel");
+		Util::AddFunc(pLua, voicechat_BroadcastSplitThreaded, "BroadcastSplitThreaded");
+		Util::AddFunc(pLua, voicechat_GetMaxChannels, "GetMaxChannels");
 		Util::AddFunc(pLua, voicechat_SetPlayerMuted, "SetPlayerMuted");
 		Util::AddFunc(pLua, voicechat_IsPlayerMuted, "IsPlayerMuted");
 		Util::AddFunc(pLua, voicechat_IsPlayerDeaf, "IsPlayerDeaf");
